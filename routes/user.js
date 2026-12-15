@@ -69,6 +69,5 @@ app.post("/unblock/:id", unblockUser);
 
 // Get blocked users
 app.get("/blocked", getBlockedUsers);
-app.get("/blocked-users", getBlockedUsers);
 
 export default app;
