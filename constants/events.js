@@ -26,6 +26,9 @@ const MESSAGE_BLOCKED = "message-blocked";
 export const UNBLOCK_USER = "unblock-user"
 export const GET_BLOCKED_USERS = "get-blocked-users"
 export const USER_BLOCKED = "user-blocked"
+export const BLOCK_USER_RESULT = "block-user-result"
+export const MESSAGE_DELETED = "message-deleted"
+export const MESSAGE_READ = "message-read"
 export const USER_UNBLOCKED = "user-unblocked"
 export const MESSAGE_FROM_BLOCKED_USER = "message-from-blocked-user"
 

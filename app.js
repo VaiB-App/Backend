@@ -7,7 +7,6 @@ import { errorMiddleware } from "./middlewares/error.js"
 import cookieParser from "cookie-parser"
 import { Server } from "socket.io"
 import { createServer } from "http"
-import { v4 as uuid } from "uuid"
 import cors from "cors"
 import { v2 as cloudinary } from "cloudinary"
 import {
@@ -21,27 +20,28 @@ import {
   INAPPROPRIATE_MESSAGE,
   SPAM_DETECTED,
   BLOCK_USER,
+  BLOCK_USER_RESULT,
   USER_BLOCKED,
   MESSAGE_BLOCKED,
   REPLY_MESSAGE,
   UNBLOCK_USER,
   GET_BLOCKED_USERS,
   MESSAGE_FROM_BLOCKED_USER,
-  USER_BLOCKED_FOR_INAPPROPRIATE,
+  MESSAGE_READ,
 } from "./constants/events.js"
 import { getSockets } from "./lib/helper.js"
 import { userSocketIDs, userSocketIDSets } from "./lib/socketState.js"
 import { Message } from "./models/message.js"
+import { CallLog } from "./models/callLog.js"
 import { Chat } from "./models/chat.js"
 import { corsOptions } from "./constants/config.js"
 import { socketAuthenticator } from "./middlewares/auth.js"
-import { checkSpamContent, analyzeImageForSpam, blockUser, checkUserSpamHistory } from "./middlewares/spamFilter.js"
+import { checkSpamContent, analyzeImageForSpam, checkUserSpamHistory } from "./middlewares/spamFilter.js"
 import { handleBlockUser, handleUnblockUser, getBlockedUsers, isUserBlocked } from "./controllers/chat.js"
 // Import the new inappropriate content filter functions
 import { 
   checkInappropriateContent, 
   blockUserForInappropriate, 
-  checkUserInappropriateHistory 
 } from "./middlewares/InappropriateContentFilter.js"
 
 import userRoute from "./routes/user.js"
@@ -59,16 +59,47 @@ const envMode = process.env.NODE_ENV?.trim() || "PRODUCTION"
 const adminSecretKey = process.env.ADMIN_SECRET_KEY || "adsasdsdfsdfsdfd"
 const onlineUsers = new Set()
 const callSessions = new Map()
+const gameInvitations = new Map()
+const ticTacToeGames = new Map()
+const memoryInvitations = new Map()
+const memoryGames = new Map()
+const winningLines = [
+  [0, 1, 2], [3, 4, 5], [6, 7, 8],
+  [0, 3, 6], [1, 4, 7], [2, 5, 8],
+  [0, 4, 8], [2, 4, 6],
+]
 
-// Helper function to find socket by user ID - Fixed to handle undefined/null userId
-const findSocketByUserId = (userId) => {
-  if (!userId) {
-    console.warn("findSocketByUserId called with undefined or null userId")
-    return null
-  }
-  
-  const socketId = userSocketIDs.get(userId.toString())
-  return socketId ? io.sockets.sockets.get(socketId) : null
+const getTicTacToeResult = (board) => {
+  const line = winningLines.find(([a, b, c]) => board[a] && board[a] === board[b] && board[b] === board[c])
+  return line ? { winner: board[line[0]], winningLine: line } : board.every(Boolean) ? { winner: "draw", winningLine: [] } : null
+}
+
+const emitGameState = (game) => {
+  io.to(game.sockets).emit("game:state", {
+    chatId: game.chatId,
+    board: game.board,
+    turn: game.turn,
+    players: game.players,
+    status: game.status,
+    winner: game.winner,
+    winningLine: game.winningLine,
+  })
+}
+
+const emitMemoryState = (game) => {
+  io.to(game.sockets).emit("memory:state", {
+    chatId: game.chatId,
+    deck: game.deck,
+    matchedIndices: game.matchedIndices,
+    flippedIndices: game.flippedIndices,
+    turn: game.turn,
+    players: game.players,
+    scores: game.scores,
+    status: game.status,
+    winner: game.winner,
+    resolving: game.resolving,
+    moves: game.moves,
+  })
 }
 
 connectDB(mongoURI)
@@ -83,16 +114,43 @@ cloudinary.config({
 
 const app = express()
 const server = createServer(app)
+// const io = new Server(server, {
+//   cors: corsOptions,
+// })
 const io = new Server(server, {
   cors: corsOptions,
-})
+});
 
 app.set("io", io)
 
+const writeCallLog = async (session, status, endedAt = new Date()) => {
+  try {
+    const log = await CallLog.create({
+      chat: session.chatId,
+      caller: session.callerId,
+      receiver: session.calleeId,
+      type: session.isVideo ? "video" : "voice",
+      status,
+      durationSeconds: session.acceptedAt
+        ? Math.max(0, Math.floor((endedAt.getTime() - session.acceptedAt.getTime()) / 1000))
+        : 0,
+      startedAt: session.createdAt,
+      endedAt,
+    })
+    const targetSockets = [...new Set([session.callerSocketId, ...(session.calleeSocketIds || [])].filter(Boolean))]
+    io.to(targetSockets).emit("call:log", { chatId: session.chatId, callLogId: log._id.toString() })
+    return log
+  } catch (error) {
+    console.error("Could not save call history", error)
+    return null
+  }
+}
+
 // Using Middlewares Here
+app.use(cors(corsOptions))
+app.options("*", cors(corsOptions))
 app.use(express.json())
 app.use(cookieParser())
-app.use(cors(corsOptions))
 
 app.use("/api/v1/user", userRoute)
 app.use("/api/v1/chat", chatRoute)
@@ -117,23 +175,15 @@ io.on("connection", (socket) => {
   // Handle reply messages
   socket.on(REPLY_MESSAGE, async ({ chatId, members, message, replyToId, replyToSender, replyToContent }) => {
     try {
-      // Check if any member has blocked the sender
-      for (const memberId of members) {
-        if (memberId.toString() === user._id.toString()) continue // Skip self
-
-        const isBlocked = await isUserBlocked(memberId, user._id)
-        if (isBlocked) {
-          // Notify sender that message was blocked
-          socket.emit(MESSAGE_BLOCKED, {
-            message: "Your message was not delivered because you have been blocked by the recipient.",
-          })
-
-          // Emit event to sender about being blocked
-          socket.emit(MESSAGE_FROM_BLOCKED_USER, {
-            blockedBy: memberId,
-          })
-
-          return // Stop processing this message
+      const chat = await Chat.findOne({ _id: chatId, members: user._id }).select("members groupChat")
+      if (!chat) return socket.emit(MESSAGE_BLOCKED, { message: "This chat is no longer available." })
+      members = chat.members
+      if (!chat.groupChat) {
+        const otherMemberId = chat.members.find((memberId) => memberId.toString() !== user._id.toString())
+        if (otherMemberId && (await isUserBlocked(otherMemberId, user._id) || await isUserBlocked(user._id, otherMemberId))) {
+          socket.emit(MESSAGE_BLOCKED, { message: "This message was not sent because one of you has blocked the other." })
+          socket.emit(MESSAGE_FROM_BLOCKED_USER, { blockedBy: otherMemberId.toString() })
+          return
         }
       }
 
@@ -170,27 +220,6 @@ io.on("connection", (socket) => {
           await Message.create(messageForDB)
         } catch (error) {
           console.error("Error saving inappropriate message:", error)
-        }
-
-        // Check if user has a history of inappropriate content
-        const hasInappropriateHistory = await checkUserInappropriateHistory(user._id)
-        if (hasInappropriateHistory) {
-          // Automatically block the user for recipients
-          for (const memberId of recipientMembers) {
-            await blockUserForInappropriate(user._id.toString(), memberId.toString())
-            
-            // Notify the recipient that they've blocked this user
-            const recipientSocket = findSocketByUserId(memberId)
-            if (recipientSocket) {
-              recipientSocket.emit(USER_BLOCKED_FOR_INAPPROPRIATE, {
-                blockedUser: {
-                  _id: user._id,
-                  name: user.name,
-                },
-                message: "User has been automatically blocked due to inappropriate content."
-              })
-            }
-          }
         }
 
         return // Don't process further if inappropriate content
@@ -237,7 +266,6 @@ io.on("connection", (socket) => {
       // Create message for real-time display
       const messageForRealTime = {
         content: message,
-        _id: uuid(),
         sender: {
           _id: user._id,
           name: user.name,
@@ -261,15 +289,12 @@ io.on("connection", (socket) => {
       }
 
       // Send to all members
-      const membersSocket = getSockets(members)
-      io.to(membersSocket).emit(REPLY_MESSAGE, {
-        chatId,
-        message: messageForRealTime,
-      })
-      io.to(membersSocket).emit(NEW_MESSAGE_ALERT, { chatId })
-
       try {
-        await Message.create(messageForDB)
+        const savedMessage = await Message.create(messageForDB)
+        messageForRealTime._id = savedMessage._id.toString()
+        const membersSocket = getSockets(members)
+        io.to(membersSocket).emit(REPLY_MESSAGE, { chatId, message: messageForRealTime })
+        io.to(membersSocket).emit(NEW_MESSAGE_ALERT, { chatId })
       } catch (error) {
         console.error("Error creating message:", error)
       }
@@ -280,23 +305,15 @@ io.on("connection", (socket) => {
 
   socket.on(NEW_MESSAGE, async ({ chatId, members, message, attachments = [] }) => {
     try {
-      // Check if any member has blocked the sender
-      for (const memberId of members) {
-        if (memberId.toString() === user._id.toString()) continue // Skip self
-
-        const isBlocked = await isUserBlocked(memberId, user._id)
-        if (isBlocked) {
-          // Notify sender that message was blocked
-          socket.emit(MESSAGE_BLOCKED, {
-            message: "Your message was not delivered because you have been blocked by the recipient.",
-          })
-
-          // Emit event to sender about being blocked
-          socket.emit(MESSAGE_FROM_BLOCKED_USER, {
-            blockedBy: memberId,
-          })
-
-          return // Stop processing this message
+      const chat = await Chat.findOne({ _id: chatId, members: user._id }).select("members groupChat")
+      if (!chat) return socket.emit(MESSAGE_BLOCKED, { message: "This chat is no longer available." })
+      members = chat.members
+      if (!chat.groupChat) {
+        const otherMemberId = chat.members.find((memberId) => memberId.toString() !== user._id.toString())
+        if (otherMemberId && (await isUserBlocked(otherMemberId, user._id) || await isUserBlocked(user._id, otherMemberId))) {
+          socket.emit(MESSAGE_BLOCKED, { message: "This message was not sent because one of you has blocked the other." })
+          socket.emit(MESSAGE_FROM_BLOCKED_USER, { blockedBy: otherMemberId.toString() })
+          return
         }
       }
 
@@ -337,27 +354,6 @@ io.on("connection", (socket) => {
           await Message.create(messageForDB)
         } catch (error) {
           console.error("Error saving inappropriate message:", error)
-        }
-
-        // Check if user has a history of inappropriate content
-        const hasInappropriateHistory = await checkUserInappropriateHistory(user._id)
-        if (hasInappropriateHistory) {
-          // Automatically block the user for recipients
-          for (const memberId of recipientMembers) {
-            await blockUserForInappropriate(user._id.toString(), memberId.toString())
-            
-            // Notify the recipient that they've blocked this user
-            const recipientSocket = findSocketByUserId(memberId)
-            if (recipientSocket) {
-              recipientSocket.emit(USER_BLOCKED_FOR_INAPPROPRIATE, {
-                blockedUser: {
-                  _id: user._id,
-                  name: user.name,
-                },
-                message: "User has been automatically blocked due to inappropriate content."
-              })
-            }
-          }
         }
 
         return // Don't process further if inappropriate content
@@ -426,7 +422,6 @@ io.on("connection", (socket) => {
       // Continue with normal message processing
       const messageForRealTime = {
         content: message,
-        _id: uuid(),
         sender: {
           _id: user._id,
           name: user.name,
@@ -449,53 +444,17 @@ io.on("connection", (socket) => {
         messageForDB.attachments = attachments
       }
 
-      const membersSocket = getSockets(members)
-      io.to(membersSocket).emit(NEW_MESSAGE, {
-        chatId,
-        message: messageForRealTime,
-      })
-      io.to(membersSocket).emit(NEW_MESSAGE_ALERT, { chatId })
-
       try {
-        await Message.create(messageForDB)
+        const savedMessage = await Message.create(messageForDB)
+        messageForRealTime._id = savedMessage._id.toString()
+        const membersSocket = getSockets(members)
+        io.to(membersSocket).emit(NEW_MESSAGE, { chatId, message: messageForRealTime })
+        io.to(membersSocket).emit(NEW_MESSAGE_ALERT, { chatId })
       } catch (error) {
         console.error("Error creating message:", error)
       }
     } catch (error) {
       console.error("Error in NEW_MESSAGE event:", error)
-    }
-  })
-
-  // NEW: Handle block user request
-  socket.on(BLOCK_USER, async ({ userId }) => {
-    try {
-      const success = await blockUser(userId, user._id.toString())
-
-      if (success) {
-        // Notify the blocked user
-        const blockedUserSocketId = userSocketIDs.get(userId)
-
-        if (blockedUserSocketId) {
-          io.to(blockedUserSocketId).emit(USER_BLOCKED, {
-            blockedBy: {
-              _id: user._id,
-              name: user.name,
-            },
-          })
-        }
-
-        // Notify the user who blocked
-        socket.emit(MESSAGE_BLOCKED, {
-          message: `You have successfully blocked the user.`,
-          blockedUserId: userId,
-        })
-      }
-    } catch (error) {
-      console.error("Error blocking user:", error)
-      socket.emit(MESSAGE_BLOCKED, {
-        message: `Failed to block user. Please try again.`,
-        error: true,
-      })
     }
   })
 
@@ -514,6 +473,44 @@ io.on("connection", (socket) => {
       socket.to(membersSockets).emit(STOP_TYPING, { chatId, senderId: user._id.toString() })
     } catch (error) {
       console.error("Error in STOP_TYPING event:", error)
+    }
+  })
+
+  socket.on(MESSAGE_READ, async ({ chatId } = {}) => {
+    try {
+      if (!chatId) return
+      const chat = await Chat.findOne({ _id: chatId, members: user._id }).select("_id")
+      if (!chat) return
+
+      const unreadMessages = await Message.find({
+        chat: chatId,
+        sender: { $ne: user._id },
+        readBy: { $ne: user._id },
+      }).select("_id sender").lean()
+
+      if (!unreadMessages.length) return
+
+      await Message.updateMany(
+        { _id: { $in: unreadMessages.map(({ _id }) => _id) } },
+        { $addToSet: { readBy: user._id } },
+      )
+
+      const messagesBySender = new Map()
+      unreadMessages.forEach(({ _id, sender }) => {
+        const senderId = sender.toString()
+        if (!messagesBySender.has(senderId)) messagesBySender.set(senderId, [])
+        messagesBySender.get(senderId).push(_id.toString())
+      })
+
+      messagesBySender.forEach((messageIds, senderId) => {
+        io.to(getSockets([senderId])).emit(MESSAGE_READ, {
+          chatId: chat._id.toString(),
+          messageIds,
+          readerId: user._id.toString(),
+        })
+      })
+    } catch (error) {
+      console.error("Error marking messages as read:", error)
     }
   })
 
@@ -540,27 +537,33 @@ io.on("connection", (socket) => {
   })
 
   // Block user handler
-  socket.on(BLOCK_USER, async ({ userId }) => {
+  socket.on(BLOCK_USER, async ({ userId, chatId } = {}) => {
     try {
+      if (!userId || userId.toString() === user._id.toString()) {
+        socket.emit(BLOCK_USER_RESULT, { success: false, message: "Choose another user to block." })
+        return
+      }
+      if (chatId) {
+        const chat = await Chat.findOne({ _id: chatId, members: { $all: [user._id, userId] } }).select("_id")
+        if (!chat) {
+          socket.emit(BLOCK_USER_RESULT, { success: false, message: "That user is not part of this chat." })
+          return
+        }
+      }
       const result = await handleBlockUser(user._id, userId)
-
+      socket.emit(BLOCK_USER_RESULT, { ...result, chatId })
       if (result.success) {
-        // Notify the current user
-        socket.emit(USER_BLOCKED, {
-          blockedUser: result.blockedUser,
-        })
-
-        // Find the blocked user's socket and notify them if they're online
-        const blockedUserSocket = findSocketByUserId(userId)
-        if (blockedUserSocket) {
-          blockedUserSocket.emit("you-are-blocked", {
-            by: user._id,
-            byName: user.name,
+        const targetSockets = Array.from(userSocketIDSets.get(userId.toString()) || [])
+        for (const targetSocketId of targetSockets) {
+          io.to(targetSocketId).emit(USER_BLOCKED, {
+            chatId,
+            blockedBy: { _id: user._id.toString(), name: user.name },
           })
         }
       }
     } catch (error) {
       console.error("Error in BLOCK_USER event:", error)
+      socket.emit(BLOCK_USER_RESULT, { success: false, message: "Could not block this user. Please try again.", chatId })
     }
   })
 
@@ -568,13 +571,10 @@ io.on("connection", (socket) => {
   socket.on(UNBLOCK_USER, async ({ userId }) => {
     try {
       const result = await handleUnblockUser(user._id, userId)
-
-      if (result.success) {
-        // Notify the current user
-        socket.emit("user-unblocked", { userId })
-      }
+      socket.emit("user-unblocked", { ...result, userId })
     } catch (error) {
       console.error("Error in UNBLOCK_USER event:", error)
+      socket.emit("user-unblocked", { success: false, userId, message: "Could not unblock this user." })
     }
   })
 
@@ -615,6 +615,18 @@ io.on("connection", (socket) => {
         recipientSocketIds.push(legacyRecipientSocketId)
       }
       if (!chat || !recipientSocketIds.length) {
+        if (chat) {
+          await writeCallLog({
+            callId,
+            chatId,
+            callerId,
+            calleeId: recipientId,
+            callerSocketId: socket.id,
+            calleeSocketIds: [],
+            isVideo: Boolean(data.isVideo),
+            createdAt: new Date(),
+          }, "missed")
+        }
         socket.emit("call:reject", { callId, reason: "offline" })
         return
       }
@@ -624,6 +636,9 @@ io.on("connection", (socket) => {
         chatId,
         callerId,
         calleeId: recipientId,
+        isVideo: Boolean(data.isVideo),
+        createdAt: new Date(),
+        acceptedAt: null,
         callerSocketId: socket.id,
         calleeSocketIds: recipientSocketIds,
         status: "ringing",
@@ -633,6 +648,7 @@ io.on("connection", (socket) => {
       session.timeout = setTimeout(() => {
         if (callSessions.get(callId) !== session || session.status !== "ringing") return
         callSessions.delete(callId)
+        writeCallLog(session, "missed")
         io.to(session.callerSocketId).emit("call:end", { callId, reason: "timeout" })
         io.to(session.calleeSocketIds).emit("call:end", { callId, reason: "timeout" })
       }, 60000)
@@ -650,6 +666,317 @@ io.on("connection", (socket) => {
     }
   })
 
+  // Chat scoped tic-tac-toe invitations and server-authoritative moves.
+  socket.on("game:invite", async ({ chatId } = {}) => {
+    const id = String(chatId || "")
+    const inviterId = user._id.toString()
+    try {
+      const chat = await Chat.findOne({ _id: id, members: user._id, groupChat: false }).select("members")
+      if (!chat) return socket.emit("game:error", { chatId: id, message: "This game is available in one-to-one chats only." })
+      const opponentId = chat.members.find((memberId) => memberId.toString() !== inviterId)?.toString()
+      const opponentSockets = userSocketIDSets.get(opponentId)
+      const liveOpponentSockets = Array.from(opponentSockets || []).filter((socketId) => io.sockets.sockets.has(socketId))
+      if (!liveOpponentSockets.length) return socket.emit("game:error", { chatId: id, message: "Your chat partner is offline." })
+      // A previous tab/session may have left an in-memory game behind. A new
+      // invitation always starts a fresh match after the recipient accepts.
+      ticTacToeGames.delete(id)
+      const previousInvitation = gameInvitations.get(id)
+      if (previousInvitation) {
+        const previousPlayers = [previousInvitation.inviterId, previousInvitation.opponentId]
+        for (const playerId of previousPlayers) {
+          const playerSockets = Array.from(userSocketIDSets.get(playerId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+          io.to(playerSockets).emit("game:cancelled", { chatId: id })
+        }
+      }
+
+      const invitation = { chatId: id, gameType: "tic-tac-toe", inviterId, inviterName: user.name, opponentId, createdAt: Date.now() }
+      gameInvitations.set(id, invitation)
+      io.to(liveOpponentSockets).emit("game:invitation", invitation)
+      socket.emit("game:invitation-sent", { chatId: id, opponentId })
+    } catch (error) {
+      console.error("Could not invite chat partner to game", error)
+      socket.emit("game:error", { chatId: id, message: "Could not send the game invitation." })
+    }
+  })
+
+  socket.on("game:respond", async ({ chatId, accepted } = {}) => {
+    const id = String(chatId || "")
+    const invitation = gameInvitations.get(id)
+    if (!invitation || invitation.opponentId !== user._id.toString()) return
+    try {
+      const chat = await Chat.findOne({ _id: id, members: user._id, groupChat: false }).select("_id")
+      if (!chat) return
+      gameInvitations.delete(id)
+      const inviterSockets = Array.from(userSocketIDSets.get(invitation.inviterId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+      if (!accepted) {
+        io.to(inviterSockets).emit("game:declined", { chatId: id, by: user.name })
+        return
+      }
+      const players = { [invitation.inviterId]: "X", [invitation.opponentId]: "O" }
+      // Always create a clean board when the receiver accepts this invitation.
+      const game = {
+        chatId: id,
+        players,
+        sockets: [...new Set([...inviterSockets, socket.id])],
+        board: Array(9).fill(null),
+        turn: invitation.inviterId,
+        status: "playing",
+        winner: null,
+        winningLine: [],
+      }
+      ticTacToeGames.set(id, game)
+      for (const playerSocketId of game.sockets) {
+        io.sockets.sockets.get(playerSocketId)?.emit("game:invitation-accepted", { chatId: id, gameType: "tic-tac-toe" })
+      }
+      emitGameState(game)
+    } catch (error) {
+      console.error("Could not accept game invitation", error)
+    }
+  })
+
+  socket.on("memory:invite", async ({ chatId } = {}) => {
+    const id = String(chatId || "")
+    const inviterId = user._id.toString()
+    try {
+      const chat = await Chat.findOne({ _id: id, members: user._id, groupChat: false }).select("members")
+      if (!chat) return socket.emit("game:error", { chatId: id, gameType: "memory", message: "This game is available in one-to-one chats only." })
+      const opponentId = chat.members.find((memberId) => memberId.toString() !== inviterId)?.toString()
+      const liveOpponentSockets = Array.from(userSocketIDSets.get(opponentId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+      if (!liveOpponentSockets.length) return socket.emit("game:error", { chatId: id, gameType: "memory", message: "Your chat partner is offline." })
+      memoryGames.get(id)?.resolveTimer && clearTimeout(memoryGames.get(id).resolveTimer)
+      memoryGames.delete(id)
+      const pending = memoryInvitations.get(id)
+      if (pending) {
+        for (const playerId of [pending.inviterId, pending.opponentId]) {
+          const ids = Array.from(userSocketIDSets.get(playerId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+          io.to(ids).emit("game:cancelled", { chatId: id, gameType: "memory" })
+        }
+      }
+      const invitation = { chatId: id, gameType: "memory", inviterId, inviterName: user.name, opponentId, createdAt: Date.now() }
+      memoryInvitations.set(id, invitation)
+      io.to(liveOpponentSockets).emit("game:invitation", invitation)
+      socket.emit("game:invitation-sent", { chatId: id, gameType: "memory", opponentId })
+    } catch (error) {
+      console.error("Could not invite chat partner to memory game", error)
+      socket.emit("game:error", { chatId: id, gameType: "memory", message: "Could not send the game invitation." })
+    }
+  })
+
+  socket.on("memory:respond", async ({ chatId, accepted } = {}) => {
+    const id = String(chatId || "")
+    const invitation = memoryInvitations.get(id)
+    if (!invitation || invitation.opponentId !== user._id.toString()) return
+    try {
+      const chat = await Chat.findOne({ _id: id, members: user._id, groupChat: false }).select("_id")
+      if (!chat) return
+      memoryInvitations.delete(id)
+      const inviterSockets = Array.from(userSocketIDSets.get(invitation.inviterId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+      if (!accepted) {
+        io.to(inviterSockets).emit("game:declined", { chatId: id, gameType: "memory", by: user.name })
+        return
+      }
+      const players = { [invitation.inviterId]: "X", [invitation.opponentId]: "O" }
+      const deck = Array.from({ length: 8 }, (_, index) => [index + 1, index + 1]).flat().sort(() => Math.random() - 0.5)
+      const game = {
+        chatId: id,
+        players,
+        sockets: [...new Set([...inviterSockets, socket.id])],
+        deck,
+        matchedIndices: [],
+        flippedIndices: [],
+        turn: invitation.inviterId,
+        scores: { [invitation.inviterId]: 0, [invitation.opponentId]: 0 },
+        status: "playing",
+        winner: null,
+        resolving: false,
+        resolveTimer: null,
+        moves: 0,
+      }
+      memoryGames.set(id, game)
+      for (const playerSocketId of game.sockets) {
+        io.sockets.sockets.get(playerSocketId)?.emit("memory:invitation-accepted", { chatId: id, gameType: "memory" })
+      }
+      emitMemoryState(game)
+    } catch (error) {
+      console.error("Could not accept memory game invitation", error)
+    }
+  })
+
+  socket.on("memory:flip", ({ chatId, index } = {}) => {
+    const id = String(chatId || "")
+    const game = memoryGames.get(id)
+    const playerId = user._id.toString()
+    if (!game || game.status !== "playing" || game.turn !== playerId || game.resolving) return
+    if (!Number.isInteger(index) || index < 0 || index >= game.deck.length) return
+    if (game.matchedIndices.includes(index) || game.flippedIndices.includes(index)) return
+
+    game.flippedIndices.push(index)
+    if (game.flippedIndices.length === 1) {
+      emitMemoryState(game)
+      return
+    }
+
+    game.moves += 1
+    const [first, second] = game.flippedIndices
+    if (game.deck[first] === game.deck[second]) {
+      game.matchedIndices.push(first, second)
+      game.scores[playerId] += 1
+      game.flippedIndices = []
+      if (game.matchedIndices.length === game.deck.length) {
+        game.status = "finished"
+        const [xId, oId] = Object.keys(game.players)
+        game.winner = game.scores[xId] === game.scores[oId] ? "draw" : game.scores[xId] > game.scores[oId] ? xId : oId
+      }
+      emitMemoryState(game)
+      return
+    }
+
+    game.resolving = true
+    emitMemoryState(game)
+    game.resolveTimer = setTimeout(() => {
+      if (memoryGames.get(id) !== game || game.status !== "playing") return
+      game.flippedIndices = []
+      game.resolving = false
+      game.turn = Object.keys(game.players).find((id) => id !== playerId)
+      emitMemoryState(game)
+    }, 1100)
+  })
+
+  socket.on("memory:restart", ({ chatId } = {}) => {
+    const id = String(chatId || "")
+    const game = memoryGames.get(id)
+    const playerId = user._id.toString()
+    if (!game || game.status !== "finished" || !game.players[playerId]) return
+    game.deck = Array.from({ length: 8 }, (_, index) => [index + 1, index + 1]).flat().sort(() => Math.random() - 0.5)
+    game.matchedIndices = []
+    game.flippedIndices = []
+    game.turn = Object.keys(game.players).find((id) => game.players[id] === "X")
+    game.scores = Object.fromEntries(Object.keys(game.players).map((id) => [id, 0]))
+    game.status = "playing"
+    game.winner = null
+    game.resolving = false
+    game.moves = 0
+    emitMemoryState(game)
+  })
+
+  socket.on("memory:leave", ({ chatId } = {}) => {
+    const id = String(chatId || "")
+    const playerId = user._id.toString()
+    const pending = memoryInvitations.get(id)
+    if (pending && [pending.inviterId, pending.opponentId].includes(playerId)) {
+      memoryInvitations.delete(id)
+      const otherId = pending.inviterId === playerId ? pending.opponentId : pending.inviterId
+      const ids = Array.from(userSocketIDSets.get(otherId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+      io.to(ids).emit("game:cancelled", { chatId: id, gameType: "memory" })
+    }
+    const game = memoryGames.get(id)
+    if (!game?.players[playerId]) return
+    clearTimeout(game.resolveTimer)
+    const otherId = Object.keys(game.players).find((id) => id !== playerId)
+    const ids = Array.from(userSocketIDSets.get(otherId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+    io.to(ids).emit("game:ended", { chatId: id, gameType: "memory", reason: game.status === "playing" ? "opponent-left" : "match-closed" })
+    memoryGames.delete(id)
+  })
+
+  socket.on("memory:sync", ({ chatId } = {}) => {
+    const id = String(chatId || "")
+    const playerId = user._id.toString()
+    const game = memoryGames.get(id)
+    if (game?.players[playerId]) {
+      game.sockets = [...new Set([...game.sockets, socket.id])]
+      socket.emit("memory:state", {
+        chatId: game.chatId,
+        deck: game.deck,
+        matchedIndices: game.matchedIndices,
+        flippedIndices: game.flippedIndices,
+        turn: game.turn,
+        players: game.players,
+        scores: game.scores,
+        status: game.status,
+        winner: game.winner,
+        resolving: game.resolving,
+        moves: game.moves,
+      })
+    } else if (memoryInvitations.get(id)?.opponentId === playerId) {
+      socket.emit("game:invitation", memoryInvitations.get(id))
+    }
+  })
+
+  socket.on("game:move", ({ chatId, index } = {}) => {
+    const id = String(chatId || "")
+    const game = ticTacToeGames.get(id)
+    const playerId = user._id.toString()
+    if (!game || game.status !== "playing" || game.turn !== playerId) return
+    if (!Number.isInteger(index) || index < 0 || index > 8 || game.board[index] !== null) return
+    game.board[index] = game.players[playerId]
+    const result = getTicTacToeResult(game.board)
+    if (result) {
+      game.status = "finished"
+      game.winner = result.winner === "draw" ? "draw" : playerId
+      game.winningLine = result.winningLine
+    } else {
+      game.turn = Object.keys(game.players).find((id) => id !== playerId)
+    }
+    emitGameState(game)
+  })
+
+  socket.on("game:restart", ({ chatId } = {}) => {
+    const id = String(chatId || "")
+    const game = ticTacToeGames.get(id)
+    const playerId = user._id.toString()
+    if (!game || game.status !== "finished" || !game.players[playerId]) return
+    game.board = Array(9).fill(null)
+    game.turn = Object.keys(game.players).find((id) => game.players[id] === "X")
+    game.status = "playing"
+    game.winner = null
+    game.winningLine = []
+    emitGameState(game)
+  })
+
+  socket.on("game:leave", ({ chatId } = {}) => {
+    const id = String(chatId || "")
+    const playerId = user._id.toString()
+    const invitation = gameInvitations.get(id)
+    if (invitation && [invitation.inviterId, invitation.opponentId].includes(playerId)) {
+      gameInvitations.delete(id)
+      const otherId = invitation.inviterId === playerId ? invitation.opponentId : invitation.inviterId
+      const otherSockets = Array.from(userSocketIDSets.get(otherId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+      io.to(otherSockets).emit("game:cancelled", { chatId: id })
+    }
+    const game = ticTacToeGames.get(id)
+    if (game?.players[playerId]) {
+      const otherId = Object.keys(game.players).find((id) => id !== playerId)
+      const otherSockets = Array.from(userSocketIDSets.get(otherId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+      io.to(otherSockets).emit("game:ended", {
+        chatId: id,
+        reason: game.status === "playing" ? "opponent-left" : "match-closed",
+      })
+      ticTacToeGames.delete(id)
+    }
+  })
+
+  socket.on("game:sync", async ({ chatId } = {}) => {
+    const id = String(chatId || "")
+    const playerId = user._id.toString()
+    const game = ticTacToeGames.get(id)
+    if (game?.players[playerId]) {
+      const playerSockets = Array.from(userSocketIDSets.get(playerId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+      game.sockets = [...new Set([...game.sockets, ...playerSockets])]
+      socket.emit("game:state", {
+        chatId: game.chatId,
+        board: game.board,
+        turn: game.turn,
+        players: game.players,
+        status: game.status,
+        winner: game.winner,
+        winningLine: game.winningLine,
+      })
+      return
+    }
+    const invitation = gameInvitations.get(id)
+    if (invitation?.opponentId === playerId) socket.emit("game:invitation", invitation)
+  })
+
   const forwardCallEvent = (event, getPayload) => {
     socket.on(event, (data = {}) => {
       const session = callSessions.get(String(data.callId || ""))
@@ -665,6 +992,7 @@ io.on("connection", (socket) => {
       if (event === "call:accept") {
         if (!fromCallee || session.status !== "ringing") return
         session.status = "active"
+        session.acceptedAt = new Date()
         clearTimeout(session.timeout)
       } else if (event !== "call:reject" && event !== "call:end" && session.status !== "active") {
         return
@@ -673,6 +1001,14 @@ io.on("connection", (socket) => {
       io.to(targetSocketId).emit(event, { callId: session.callId, ...getPayload(data, user) })
       if (event === "call:reject" || event === "call:end") {
         clearTimeout(session.timeout)
+        const logStatus = event === "call:reject"
+          ? (data.reason === "declined" ? "declined" : "missed")
+          : session.acceptedAt
+            ? "completed"
+            : data.reason === "media-error"
+              ? "failed"
+              : "missed"
+        writeCallLog(session, logStatus)
         callSessions.delete(session.callId)
       }
     })
@@ -696,11 +1032,27 @@ io.on("connection", (socket) => {
         userSocketIDSets.delete(userId)
         userSocketIDs.delete(userId)
         onlineUsers.delete(userId)
+        for (const [chatId, game] of ticTacToeGames) {
+          if (game.status !== "playing" || !game.players[userId]) continue
+          const otherId = Object.keys(game.players).find((id) => id !== userId)
+          const otherSockets = Array.from(userSocketIDSets.get(otherId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+          io.to(otherSockets).emit("game:ended", { chatId, reason: "opponent-left" })
+          ticTacToeGames.delete(chatId)
+        }
+        for (const [chatId, game] of memoryGames) {
+          if (game.status !== "playing" || !game.players[userId]) continue
+          clearTimeout(game.resolveTimer)
+          const otherId = Object.keys(game.players).find((id) => id !== userId)
+          const otherSockets = Array.from(userSocketIDSets.get(otherId) || []).filter((socketId) => io.sockets.sockets.has(socketId))
+          io.to(otherSockets).emit("game:ended", { chatId, gameType: "memory", reason: "opponent-left" })
+          memoryGames.delete(chatId)
+        }
       }
       for (const [callId, session] of callSessions) {
         if (session.callerSocketId !== socket.id && !session.calleeSocketIds.includes(socket.id)) continue
         const peerSocketId = session.callerSocketId === socket.id ? session.calleeSocketIds : session.callerSocketId
         clearTimeout(session.timeout)
+        writeCallLog(session, session.acceptedAt ? "completed" : "missed")
         io.to(peerSocketId).emit("call:end", { callId, reason: "disconnected" })
         callSessions.delete(callId)
       }

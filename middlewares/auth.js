@@ -8,13 +8,17 @@ import { asyncHandler } from '../utils/asyncHandler.js';
 
 const adminSecretKey = process.env.ADMIN_SECRET_KEY || "adsasdsdfsdfd";
 
-const isAuthenticated = TryCatch((req, res, next) => {
+const isAuthenticated = TryCatch(async (req, res, next) => {
   const token = req.cookies[CHATTU_TOKEN];
   if (!token)
     return next(new ErrorHandler("Please login to access this route", 401));
 
   const decodedData = jwt.verify(token, process.env.JWT_SECRET);
-
+  const user = await User.findById(decodedData._id).select("bannedUntil")
+  if (!user) return next(new ErrorHandler("Please login to access this route", 401))
+  if (user.bannedUntil && user.bannedUntil > new Date()) {
+    return next(new ErrorHandler(`This account is suspended until ${user.bannedUntil.toLocaleString()}.`, 403))
+  }
   
   req.user = decodedData._id;
 
@@ -52,6 +56,9 @@ const socketAuthenticator = async (err, socket, next) => {
 
     if (!user)
       return next(new ErrorHandler("Please login to access this route", 401));
+
+    if (user.bannedUntil && user.bannedUntil > new Date())
+      return next(new ErrorHandler("This account is suspended until its one-week ban expires.", 403));
 
     socket.user = user;
 

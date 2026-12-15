@@ -13,6 +13,11 @@ const schema = new mongoose.Schema(
       required: true,
       unique: true,
     },
+    bio: {
+      type: String,
+      default: "",
+      maxlength: 300,
+    },
     password: {
       type: String,
       required: true,
@@ -37,6 +42,14 @@ const schema = new mongoose.Schema(
     spamReportCount: {
       type: Number,
       default: 0,
+    },
+    reportCount: {
+      type: Number,
+      default: 0,
+    },
+    bannedUntil: {
+      type: Date,
+      default: null,
     },
   },
   {

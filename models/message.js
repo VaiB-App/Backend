@@ -21,6 +21,10 @@ const schema = new Schema(
       ref: "User",
       required: true,
     },
+    readBy: {
+      type: [{ type: Types.ObjectId, ref: "User" }],
+      default: [],
+    },
     chat: {
       type: Types.ObjectId,
       ref: "Chat",
@@ -56,5 +60,7 @@ const schema = new Schema(
     timestamps: true,
   },
 )
+
+schema.index({ chat: 1, createdAt: -1 })
 
 export const Message = mongoose.models.Message || model("Message", schema)

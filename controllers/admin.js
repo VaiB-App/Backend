@@ -51,7 +51,7 @@ const allUsers = TryCatch(async (req, res) => {
   const users = await User.find({});
 
   const transformedUsers = await Promise.all(
-    users.map(async ({ name, username, avatar, _id }) => {
+    users.map(async ({ name, username, avatar, _id, reportCount, bannedUntil }) => {
       const [groups, friends] = await Promise.all([
         Chat.countDocuments({ groupChat: true, members: _id }),
         Chat.countDocuments({ groupChat: false, members: _id }),
@@ -64,6 +64,8 @@ const allUsers = TryCatch(async (req, res) => {
         _id,
         groups,
         friends,
+        reportCount: reportCount || 0,
+        bannedUntil: bannedUntil || null,
       };
     })
   );

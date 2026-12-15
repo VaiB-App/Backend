@@ -15,6 +15,7 @@ import {
 import { getOtherMember } from "../lib/helper.js";
 import { User } from "../models/user.js";
 import { Message } from "../models/message.js";
+import { Request } from "../models/request.js";
 
 const newGroupChat = TryCatch(async (req, res, next) => {
   const { name, members } = req.body;
@@ -43,8 +44,24 @@ const getMyChats = TryCatch(async (req, res, next) => {
     "name avatar"
   );
 
+  const lastMessages = chats.length
+    ? await Message.aggregate([
+        { $match: { chat: { $in: chats.map(({ _id }) => _id) } } },
+        { $sort: { createdAt: -1 } },
+        { $group: {
+          _id: "$chat",
+          content: { $first: "$content" },
+          attachments: { $first: "$attachments" },
+          createdAt: { $first: "$createdAt" },
+          sender: { $first: "$sender" },
+        } },
+      ])
+    : [];
+  const lastMessageByChat = new Map(lastMessages.map((message) => [message._id.toString(), message]));
+
   const transformedChats = chats.map(({ _id, name, members, groupChat }) => {
     const otherMember = getOtherMember(members, req.user);
+    const lastMessage = lastMessageByChat.get(_id.toString());
 
     return {
       _id,
@@ -59,6 +76,11 @@ const getMyChats = TryCatch(async (req, res, next) => {
         }
         return prev;
       }, []),
+      lastMessage: lastMessage ? {
+        text: lastMessage.content || (lastMessage.attachments?.length ? "Sent an attachment" : ""),
+        createdAt: lastMessage.createdAt,
+        senderId: lastMessage.sender?.toString(),
+      } : null,
     };
   });
 
@@ -232,6 +254,16 @@ const sendAttachments = TryCatch(async (req, res, next) => {
 
   if (!chat) return next(new ErrorHandler("Chat not found", 404));
 
+  const currentUserId = req.user.toString()
+  if (!chat.members.some((memberId) => memberId.toString() === currentUserId))
+    return next(new ErrorHandler("You are not a member of this chat", 403))
+
+  if (!chat.groupChat) {
+    const otherMemberId = chat.members.find((memberId) => memberId.toString() !== currentUserId)
+    if (otherMemberId && (await isUserBlocked(currentUserId, otherMemberId) || await isUserBlocked(otherMemberId, currentUserId)))
+      return next(new ErrorHandler("This message was not sent because one of you has blocked the other", 403))
+  }
+
   if (files.length < 1)
     return next(new ErrorHandler("Please provide attachments", 400));
 
@@ -339,7 +371,7 @@ const deleteChat = TryCatch(async (req, res, next) => {
       new ErrorHandler("You are not allowed to delete the group", 403)
     );
 
-  if (!chat.groupChat && !chat.members.includes(req.user.toString())) {
+  if (!chat.members.some((memberId) => memberId.toString() === req.user.toString())) {
     return next(
       new ErrorHandler("You are not allowed to delete the chat", 403)
     );
@@ -358,18 +390,62 @@ const deleteChat = TryCatch(async (req, res, next) => {
     attachments.forEach(({ public_id }) => public_ids.push(public_id))
   );
 
-  await Promise.all([
-    deletFilesFromCloudinary(public_ids),
-    chat.deleteOne(),
-    Message.deleteMany({ chat: chatId }),
-  ]);
+  try {
+    if (public_ids.length) await deletFilesFromCloudinary(public_ids)
+  } catch (error) {
+    console.error("Could not remove deleted chat attachments from storage:", error)
+  }
+  await Message.deleteMany({ chat: chatId })
+  if (chat.groupChat) await chat.deleteOne()
 
   emitEvent(req, REFETCH_CHATS, members);
 
   return res.status(200).json({
     success: true,
-    message: "Chat deleted successfully",
+    message: chat.groupChat ? "Chat deleted successfully" : "Chat history deleted successfully. You are still friends.",
   });
+});
+
+const unfriendUser = TryCatch(async (req, res, next) => {
+  const chat = await Chat.findById(req.params.id);
+  if (!chat) return next(new ErrorHandler("Chat not found", 404));
+  if (chat.groupChat) return next(new ErrorHandler("You can only unfriend from a personal chat", 400));
+
+  const currentUserId = req.user.toString();
+  if (!chat.members.some((memberId) => memberId.toString() === currentUserId)) {
+    return next(new ErrorHandler("You are not allowed to unfriend from this chat", 403));
+  }
+
+  const otherMemberId = chat.members.find((memberId) => memberId.toString() !== currentUserId);
+  if (!otherMemberId) return next(new ErrorHandler("Chat member not found", 400));
+
+  const pairChats = await Chat.find({
+    groupChat: false,
+    members: { $all: [currentUserId, otherMemberId] },
+  }).select("_id members");
+  const chatIds = pairChats.map(({ _id }) => _id);
+  const pairMembers = [...new Set(pairChats.flatMap(({ members }) => members.map(String)))];
+
+  const attachmentMessages = await Message.find({ chat: { $in: chatIds }, attachments: { $exists: true, $ne: [] } }).select("attachments");
+  const publicIds = attachmentMessages.flatMap(({ attachments = [] }) => attachments.map(({ public_id }) => public_id).filter(Boolean));
+  if (publicIds.length) {
+    try { await deletFilesFromCloudinary(publicIds); }
+    catch (error) { console.error("Could not remove unfriended chat attachments from storage:", error); }
+  }
+
+  await Promise.all([
+    Message.deleteMany({ chat: { $in: chatIds } }),
+    Chat.deleteMany({ _id: { $in: chatIds } }),
+    Request.deleteMany({
+      $or: [
+        { sender: currentUserId, receiver: otherMemberId },
+        { sender: otherMemberId, receiver: currentUserId },
+      ],
+    }),
+  ]);
+
+  if (pairMembers.length) emitEvent(req, REFETCH_CHATS, pairMembers);
+  return res.status(200).json({ success: true, message: "User unfriended and chat history removed" });
 });
 
 const getMessages = TryCatch(async (req, res, next) => {
@@ -383,7 +459,7 @@ const getMessages = TryCatch(async (req, res, next) => {
 
   if (!chat) return next(new ErrorHandler("Chat not found", 404));
 
-  if (!chat.members.includes(req.user.toString()))
+  if (!chat.members.some((memberId) => memberId.toString() === req.user.toString()))
     return next(
       new ErrorHandler("You are not allowed to access this chat", 403)
     );
@@ -407,28 +483,54 @@ const getMessages = TryCatch(async (req, res, next) => {
   });
 });
 
+const deleteMessage = TryCatch(async (req, res, next) => {
+  const { chatId, senderId, content, createdAt } = req.body || {}
+  const messageId = req.params.messageId
+  const isMongoId = /^[a-f\d]{24}$/i.test(messageId)
+  let message = isMongoId ? await Message.findById(messageId) : null
+
+  // Older live messages used client UUIDs instead of their MongoDB _id.
+  // Resolve those using the message details sent with the delete request.
+  if (!message && !isMongoId && chatId && senderId && typeof content === "string" && createdAt) {
+    const accessibleChat = await Chat.findOne({ _id: chatId, members: req.user }).select("_id members")
+    if (!accessibleChat) return next(new ErrorHandler("You are not allowed to delete messages in this chat", 403))
+    const eventTime = new Date(createdAt)
+    if (!Number.isNaN(eventTime.getTime())) {
+      message = await Message.findOne({
+        chat: accessibleChat._id,
+        sender: senderId,
+        content,
+        createdAt: { $gte: new Date(eventTime.getTime() - 5000), $lte: new Date(eventTime.getTime() + 5000) },
+      }).sort({ createdAt: -1 })
+    }
+  }
+  if (!message) return next(new ErrorHandler("Message not found", 404))
+  const chat = await Chat.findOne({ _id: message.chat, members: req.user }).select("members")
+  if (!chat) return next(new ErrorHandler("You are not allowed to delete this message", 403))
+
+  const publicIds = (message.attachments || []).map(({ public_id }) => public_id).filter(Boolean)
+  if (publicIds.length) {
+    try { await deletFilesFromCloudinary(publicIds) }
+    catch (error) { console.error("Could not remove deleted message attachments from storage:", error) }
+  }
+
+  await message.deleteOne()
+  emitEvent(req, "message-deleted", chat.members, { chatId: chat._id.toString(), messageId: message._id.toString(), deletedBy: req.user.toString() })
+  return res.status(200).json({ success: true, message: "Message deleted" })
+})
+
 
 
 
 const handleBlockUser = async (userId, blockedUserId) => {
   try {
-    // Find the user
-    const user = await User.findById(userId)
-    if (!user) {
-      throw new Error("User not found")
-    }
-
-    // Check if user is already blocked
-    if (user.blockedUsers.includes(blockedUserId)) {
-      return { success: true, message: "User is already blocked" }
-    }
-
-    // Add to blocked users array
-    user.blockedUsers.push(blockedUserId)
-    await user.save()
-
-    // Get blocked user details to return
-    const blockedUser = await User.findById(blockedUserId, "name email avatar")
+    if (userId.toString() === blockedUserId.toString()) throw new Error("You cannot block yourself")
+    const [user, blockedUser] = await Promise.all([
+      User.findByIdAndUpdate(userId, { $addToSet: { blockedUsers: blockedUserId } }, { new: true }),
+      User.findById(blockedUserId, "name username avatar"),
+    ])
+    if (!user) throw new Error("User not found")
+    if (!blockedUser) throw new Error("Blocked user not found")
 
     return {
       success: true,
@@ -494,7 +596,7 @@ const isUserBlocked = async (userId, targetUserId) => {
     const user = await User.findById(userId)
     if (!user) return false
 
-    return user.blockedUsers.includes(targetUserId)
+    return (user.blockedUsers || []).some((blockedId) => blockedId.toString() === targetUserId.toString())
   } catch (error) {
     console.error("Error checking if user is blocked:", error)
     return false
@@ -515,7 +617,9 @@ export {
   getChatDetails,
   renameGroup,
   deleteChat,
+  unfriendUser,
   getMessages,
+  deleteMessage,
   handleBlockUser,
   handleUnblockUser,
   getBlockedUsers,

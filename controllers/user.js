@@ -9,6 +9,7 @@ import { Request } from "../models/request.js";
 
 import { User } from '../models/user.js';
 import { Chat } from '../models/Chat.js';
+import { Report } from '../models/report.js';
 import { ApiError } from '../utils/ApiError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 
@@ -21,6 +22,7 @@ import {
   emitEvent,
   sendToken,
   uploadFilesToCloudinary,
+  deletFilesFromCloudinary,
 } from "../utils/features.js";
 import { ErrorHandler } from "../utils/utility.js";
 
@@ -63,8 +65,74 @@ const login = TryCatch(async (req, res, next) => {
   if (!isMatch)
     return next(new ErrorHandler("Invalid Username or Password", 404));
 
+  if (user.bannedUntil && user.bannedUntil > new Date()) {
+    return res.status(403).json({
+      success: false,
+      message: `This account is suspended until ${user.bannedUntil.toLocaleString()}.`,
+      bannedUntil: user.bannedUntil,
+    });
+  }
+
   sendToken(res, user, 200, `Welcome Back, ${user.name}`);
 });
+
+export const submitUserReport = TryCatch(async (req, res, next) => {
+  const reporterId = req.user.toString()
+  const { userId, username, reason, chatId } = req.body || {}
+  const reportReason = String(reason || "").trim()
+  if (!reportReason) return next(new ErrorHandler("Please explain why you are reporting this user", 400))
+  if (reportReason.length > 1000) return next(new ErrorHandler("Report details must be 1000 characters or fewer", 400))
+
+  const target = userId
+    ? await User.findById(userId).select("name username reportCount bannedUntil")
+    : await User.findOne({ username: String(username || "").trim() }).select("name username reportCount bannedUntil")
+  if (!target) return next(new ErrorHandler("User not found", 404))
+  if (target._id.toString() === reporterId) return next(new ErrorHandler("You cannot report your own account", 400))
+
+  if (chatId) {
+    const chat = await Chat.findOne({ _id: chatId, members: { $all: [reporterId, target._id] } }).select("_id")
+    if (!chat) return next(new ErrorHandler("You can only report a user who is part of this chat", 403))
+  }
+
+  try {
+    await Report.create({ reporter: reporterId, reportedUser: target._id, reason: reportReason, chat: chatId || null })
+  } catch (error) {
+    if (error?.code === 11000) return next(new ErrorHandler("You have already reported this user", 409))
+    throw error
+  }
+
+  const reportedUser = await User.findByIdAndUpdate(target._id, { $inc: { reportCount: 1 } }, { new: true }).select("name username reportCount bannedUntil")
+  const now = new Date()
+  let newlyBanned = false
+  if (reportedUser.reportCount > 5 && (!reportedUser.bannedUntil || reportedUser.bannedUntil <= now)) {
+    const bannedUntil = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000)
+    const banResult = await User.updateOne(
+      { _id: target._id, $or: [{ bannedUntil: null }, { bannedUntil: { $lte: now } }] },
+      { $set: { bannedUntil } },
+    )
+    newlyBanned = banResult.modifiedCount > 0
+    if (newlyBanned) reportedUser.bannedUntil = bannedUntil
+  }
+
+  if (newlyBanned) {
+    const io = req.app.get("io")
+    for (const connectedSocket of io.sockets.sockets.values()) {
+      if (connectedSocket.user?._id?.toString() !== target._id.toString()) continue
+      connectedSocket.emit("account:banned", { bannedUntil: reportedUser.bannedUntil })
+      setTimeout(() => connectedSocket.disconnect(true), 50)
+    }
+  }
+
+  return res.status(201).json({
+    success: true,
+    message: newlyBanned
+      ? `${target.name} has reached the report limit and is suspended for one week.`
+      : "Your report was submitted for review.",
+    reportCount: reportedUser.reportCount,
+    bannedUntil: reportedUser.bannedUntil || null,
+    newlyBanned,
+  })
+})
 
 const getMyProfile = TryCatch(async (req, res, next) => {
   const user = await User.findById(req.user);
@@ -75,6 +143,37 @@ const getMyProfile = TryCatch(async (req, res, next) => {
     success: true,
     user,
   });
+});
+
+const updateMyProfile = TryCatch(async (req, res, next) => {
+  const user = await User.findById(req.user);
+  if (!user) return next(new ErrorHandler("User not found", 404));
+
+  const username = req.body.username?.trim();
+  if (!username) return next(new ErrorHandler("Username is required", 400));
+  if (username.length < 3 || username.length > 30) {
+    return next(new ErrorHandler("Username must be between 3 and 30 characters", 400));
+  }
+  const existingUser = await User.findOne({ username, _id: { $ne: user._id } }).select("_id");
+  if (existingUser) return next(new ErrorHandler("That username is already taken", 409));
+
+  let newAvatar;
+  const previousAvatarId = user.avatar?.public_id;
+  if (req.file) {
+    const [uploadedAvatar] = await uploadFilesToCloudinary([req.file]);
+    newAvatar = uploadedAvatar;
+  }
+
+  user.username = username;
+  user.bio = String(req.body.bio || "").trim().slice(0, 300);
+  if (newAvatar) user.avatar = newAvatar;
+  await user.save();
+
+  if (newAvatar && previousAvatarId && previousAvatarId !== newAvatar.public_id) {
+    try { await deletFilesFromCloudinary([previousAvatarId]); } catch (error) { console.error("Could not delete previous profile image", error); }
+  }
+
+  return res.status(200).json({ success: true, user, message: "Profile updated" });
 });
 
 const logout = TryCatch(async (req, res) => {
@@ -88,7 +187,9 @@ const logout = TryCatch(async (req, res) => {
 });
 
 const searchUser = TryCatch(async (req, res) => {
-  const { name = "" } = req.query;
+  const name = String(req.query.name || "").trim();
+  if (!name) return res.status(200).json({ success: true, users: [] });
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
   // Finding All my chats
   const myChats = await Chat.find({ groupChat: false, members: req.user });
@@ -98,8 +199,8 @@ const searchUser = TryCatch(async (req, res) => {
 
   // Finding all users except me and my friends
   const allUsersExceptMeAndFriends = await User.find({
-    _id: { $nin: allUsersFromMyChats },
-    name: { $regex: name, $options: "i" },
+    _id: { $nin: [...allUsersFromMyChats, req.user] },
+    name: { $regex: escapedName, $options: "i" },
   });
 
   // Modifying the response
@@ -247,7 +348,7 @@ const getMyFriends = TryCatch(async (req, res) => {
 export const blockUser = asyncHandler(async (req, res) => {
   try {
     const userIdToBlock = req.params.id;
-    const currentUserId = req.user._id;
+    const currentUserId = req.user.toString();
 
     // Check if trying to block self
     if (userIdToBlock === currentUserId) {
@@ -281,7 +382,7 @@ export const blockUser = asyncHandler(async (req, res) => {
     }
 
     // Check if already blocked
-    if (currentUser.blockedUsers.includes(userIdToBlock)) {
+    if (currentUser.blockedUsers.some((blockedId) => blockedId.toString() === userIdToBlock.toString())) {
       return res.status(200).json({
         success: true,
         message: "User is already blocked"
@@ -331,7 +432,7 @@ export const blockUser = asyncHandler(async (req, res) => {
 export const unblockUser = asyncHandler(async (req, res) => {
   try {
     const userIdToUnblock = req.params.id;
-    const currentUserId = req.user._id;
+    const currentUserId = req.user.toString();
 
     // Get current user
     const currentUser = await User.findById(currentUserId);
@@ -343,7 +444,7 @@ export const unblockUser = asyncHandler(async (req, res) => {
     }
 
     // Check if not blocked
-    if (!currentUser.blockedUsers || !currentUser.blockedUsers.includes(userIdToUnblock)) {
+    if (!currentUser.blockedUsers || !currentUser.blockedUsers.some((blockedId) => blockedId.toString() === userIdToUnblock.toString())) {
       return res.status(200).json({
         success: true,
         message: "User is not blocked"
@@ -388,7 +489,7 @@ export const unblockUser = asyncHandler(async (req, res) => {
 // Get blocked users
 export const getBlockedUsers = asyncHandler(async (req, res) => {
   try {
-    const currentUserId = req.user._id;
+    const currentUserId = req.user.toString();
 
     const currentUser = await User.findById(currentUserId)
       .populate('blockedUsers', 'name username avatar');
@@ -426,4 +527,5 @@ export {
   newUser,
   searchUser,
   sendFriendRequest,
+  updateMyProfile,
 };

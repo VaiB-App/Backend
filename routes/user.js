@@ -8,7 +8,9 @@ import {
   logout,
   newUser,
   searchUser,
+  submitUserReport,
   sendFriendRequest,
+  updateMyProfile,
 } from "../controllers/user.js";
 import {
   acceptRequestValidator,
@@ -33,6 +35,7 @@ app.post("/login", loginValidator(), validateHandler, login);
 app.use(isAuthenticated);
 
 app.get("/me", getMyProfile);
+app.put("/me", singleAvatar, updateMyProfile);
 
 app.get("/logout", logout);
 
@@ -53,6 +56,7 @@ app.put(
 );
 
 app.get("/notifications", getMyNotifications);
+app.post("/report", submitUserReport);
 
 app.get("/friends", getMyFriends);
 
