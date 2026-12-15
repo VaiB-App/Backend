@@ -24,6 +24,7 @@ import {
   USER_BLOCKED,
   MESSAGE_BLOCKED,
   REPLY_MESSAGE,
+  UNBLOCK_USER,
   GET_BLOCKED_USERS,
   MESSAGE_FROM_BLOCKED_USER,
   MESSAGE_READ,
@@ -36,7 +37,7 @@ import { Chat } from "./models/chat.js"
 import { corsOptions } from "./constants/config.js"
 import { socketAuthenticator } from "./middlewares/auth.js"
 import { checkSpamContent, analyzeImageForSpam, checkUserSpamHistory } from "./middlewares/spamFilter.js"
-import { handleBlockUser, getBlockedUsers, isUserBlocked } from "./controllers/chat.js"
+import { handleBlockUser, handleUnblockUser, getBlockedUsers, isUserBlocked } from "./controllers/chat.js"
 // Import the new inappropriate content filter functions
 import { 
   checkInappropriateContent, 
@@ -577,6 +578,34 @@ io.on("connection", (socket) => {
   })
 
   // Unblock user handler
+  socket.on(UNBLOCK_USER, async ({ userId } = {}) => {
+    try {
+      const targetId = String(userId || "")
+      if (!/^[a-f\d]{24}$/i.test(targetId) || targetId === user._id.toString()) {
+        socket.emit("user-unblocked", { success: false, userId: targetId, message: "Choose a valid user to unblock." })
+        return
+      }
+
+      const result = await handleUnblockUser(user._id, targetId)
+      socket.emit("user-unblocked", { ...result, userId: targetId })
+      if (!result.success) return
+
+      const refreshedUsers = await getBlockedUsers(user._id)
+      for (const actorSocketId of userSocketIDSets.get(user._id.toString()) || []) {
+        if (actorSocketId !== socket.id) {
+          io.to(actorSocketId).emit("user-unblocked", { ...result, userId: targetId })
+          io.to(actorSocketId).emit("blocked-users-response", { blockedUsers: refreshedUsers.blockedUsers || [] })
+        }
+      }
+      for (const targetSocketId of userSocketIDSets.get(targetId) || []) {
+        io.to(targetSocketId).emit("user-unblocked-by-peer", { userId: user._id.toString() })
+      }
+    } catch (error) {
+      console.error("Error in UNBLOCK_USER event:", error)
+      socket.emit("user-unblocked", { success: false, userId, message: "Could not unblock this user." })
+    }
+  })
+
   // Get blocked users handler
   socket.on(GET_BLOCKED_USERS, async () => {
     try {
