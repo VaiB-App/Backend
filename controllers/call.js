@@ -5,8 +5,11 @@ import { CallLog } from "../models/callLog.js"
 
 const getCallLogs = TryCatch(async (req, res, next) => {
   const chatId = req.params.id
+  if (!/^[a-f\d]{24}$/i.test(chatId)) {
+    return next(new ErrorHandler("Invalid chat ID", 400))
+  }
   const chat = await Chat.findOne({ _id: chatId, members: req.user }).select("_id")
-  if (!chat) return next(new ErrorHandler("Chat not found or access denied", 404))
+  if (!chat) return next(new ErrorHandler("Chat not found or access denied", 403))
 
   const callLogs = await CallLog.find({ chat: chatId })
     .sort({ startedAt: -1 })

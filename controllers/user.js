@@ -25,6 +25,7 @@ import {
   deletFilesFromCloudinary,
 } from "../utils/features.js";
 import { ErrorHandler } from "../utils/utility.js";
+import { userSocketIDSets } from "../lib/socketState.js";
 
 // Create a new user and save it to the database and save token in cookie
 const newUser = TryCatch(async (req, res, next) => {
@@ -443,20 +444,15 @@ export const unblockUser = asyncHandler(async (req, res) => {
       });
     }
 
-    // Check if not blocked
-    if (!currentUser.blockedUsers || !currentUser.blockedUsers.some((blockedId) => blockedId.toString() === userIdToUnblock.toString())) {
-      return res.status(200).json({
-        success: true,
-        message: "User is not blocked"
-      });
+    if (!/^[a-f\d]{24}$/i.test(userIdToUnblock)) {
+      return res.status(400).json({ success: false, message: "Invalid user ID" });
     }
 
-    // Remove from blocked users array
-    currentUser.blockedUsers = currentUser.blockedUsers.filter(
-      blockedId => blockedId.toString() !== userIdToUnblock.toString()
+    // Atomic and idempotent: repeated unblock requests still return success.
+    await User.updateOne(
+      { _id: currentUserId },
+      { $pull: { blockedUsers: userIdToUnblock } }
     );
-
-    await currentUser.save();
 
     // Update chats
     try {
@@ -473,9 +469,21 @@ export const unblockUser = asyncHandler(async (req, res) => {
       // Continue execution even if chat update fails
     }
 
+    const updatedUser = await User.findById(currentUserId).populate("blockedUsers", "name username avatar email");
+    const io = req.app.get("io");
+    const userSockets = Array.from(userSocketIDSets.get(currentUserId) || []);
+    const peerSockets = Array.from(userSocketIDSets.get(userIdToUnblock) || []);
+    for (const socketId of userSockets) {
+      io?.to(socketId).emit("blocked-users-response", { blockedUsers: updatedUser?.blockedUsers || [] });
+    }
+    for (const socketId of peerSockets) {
+      io?.to(socketId).emit("user-unblocked-by-peer", { userId: currentUserId });
+    }
     return res.status(200).json({
       success: true,
-      message: "User unblocked successfully"
+      message: "User unblocked successfully",
+      blockedUsers: updatedUser?.blockedUsers || [],
+      userId: userIdToUnblock,
     });
   } catch (error) {
     console.error("Unblock user error:", error);
