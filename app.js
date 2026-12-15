@@ -553,9 +553,19 @@ io.on("connection", (socket) => {
       const result = await handleBlockUser(user._id, userId)
       socket.emit(BLOCK_USER_RESULT, { ...result, chatId })
       if (result.success) {
+        const actorSockets = Array.from(userSocketIDSets.get(user._id.toString()) || [])
         const targetSockets = Array.from(userSocketIDSets.get(userId.toString()) || [])
+        for (const actorSocketId of actorSockets) {
+          if (actorSocketId !== socket.id) io.to(actorSocketId).emit(BLOCK_USER_RESULT, { ...result, chatId })
+        }
         for (const targetSocketId of targetSockets) {
           io.to(targetSocketId).emit(USER_BLOCKED, {
+            chatId,
+            blockedBy: { _id: user._id.toString(), name: user.name },
+          })
+        }
+        for (const actorSocketId of actorSockets) {
+          io.to(actorSocketId).emit(USER_BLOCKED, {
             chatId,
             blockedBy: { _id: user._id.toString(), name: user.name },
           })
@@ -568,10 +578,26 @@ io.on("connection", (socket) => {
   })
 
   // Unblock user handler
-  socket.on(UNBLOCK_USER, async ({ userId }) => {
+  socket.on(UNBLOCK_USER, async ({ userId } = {}) => {
     try {
+      if (!userId || userId.toString() === user._id.toString()) {
+        socket.emit("user-unblocked", { success: false, userId, message: "Choose a valid user to unblock." })
+        return
+      }
       const result = await handleUnblockUser(user._id, userId)
       socket.emit("user-unblocked", { ...result, userId })
+      if (result.success) {
+        const refreshedUsers = await getBlockedUsers(user._id)
+        for (const actorSocketId of userSocketIDSets.get(user._id.toString()) || []) {
+          if (actorSocketId !== socket.id) {
+            io.to(actorSocketId).emit("user-unblocked", { ...result, userId })
+            io.to(actorSocketId).emit("blocked-users-response", { blockedUsers: refreshedUsers.blockedUsers || [] })
+          }
+        }
+        for (const targetSocketId of userSocketIDSets.get(userId.toString()) || []) {
+          io.to(targetSocketId).emit("user-unblocked-by-peer", { userId: user._id.toString() })
+        }
+      }
     } catch (error) {
       console.error("Error in UNBLOCK_USER event:", error)
       socket.emit("user-unblocked", { success: false, userId, message: "Could not unblock this user." })
@@ -582,10 +608,9 @@ io.on("connection", (socket) => {
   socket.on(GET_BLOCKED_USERS, async () => {
     try {
       const result = await getBlockedUsers(user._id)
-
-      socket.emit("blocked-users-response", {
-        blockedUsers: result.blockedUsers,
-      })
+      const blockedUsers = result.blockedUsers || []
+      const activeSockets = Array.from(userSocketIDSets.get(user._id.toString()) || [socket.id])
+      for (const activeSocketId of activeSockets) io.to(activeSocketId).emit("blocked-users-response", { blockedUsers })
     } catch (error) {
       console.error("Error in GET_BLOCKED_USERS event:", error)
       socket.emit("blocked-users-response", { blockedUsers: [] })
@@ -1069,10 +1094,10 @@ io.on("connection", (socket) => {
 
       if (success) {
         // Notify the blocked user
-        const blockedUserSocketId = userSocketIDs.get(userId)
+        const blockedUserSocketIds = Array.from(userSocketIDSets.get(userId.toString()) || [])
 
-        if (blockedUserSocketId) {
-          io.to(blockedUserSocketId).emit(USER_BLOCKED, {
+        if (blockedUserSocketIds.length) {
+          io.to(blockedUserSocketIds).emit(USER_BLOCKED, {
             blockedBy: {
               _id: user._id,
               name: user.name,

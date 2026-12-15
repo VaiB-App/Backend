@@ -549,23 +549,14 @@ const handleUnblockUser = async (userId, blockedUserId) => {
       throw new Error("Missing userId or blockedUserId");
     }
 
-    const user = await User.findById(userId);
-    if (!user) {
-      throw new Error("User not found");
-    }
+    const user = await User.findByIdAndUpdate(
+      userId,
+      { $pull: { blockedUsers: blockedUserId } },
+      { new: true }
+    );
+    if (!user) throw new Error("User not found");
 
-    user.blockedUsers = user.blockedUsers.filter((id) => {
-      if (!id) {
-        console.warn("Null or invalid ID found in blockedUsers:", id);
-        return true; // keep it to avoid breaking the rest
-      }
-
-      return id.toString() !== blockedUserId.toString();
-    });
-
-    await user.save();
-
-    return { success: true, message: "User unblocked successfully" };
+    return { success: true, message: "User unblocked successfully", blockedUsers: user.blockedUsers };
   } catch (error) {
     console.error("Error unblocking user:", error);
     return { success: false, message: error.message };
