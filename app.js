@@ -22,6 +22,7 @@ import {
   BLOCK_USER,
   BLOCK_USER_RESULT,
   USER_BLOCKED,
+  BLOCK_STATE_CHANGED,
   MESSAGE_BLOCKED,
   REPLY_MESSAGE,
   UNBLOCK_USER,
@@ -39,10 +40,7 @@ import { socketAuthenticator } from "./middlewares/auth.js"
 import { checkSpamContent, analyzeImageForSpam, checkUserSpamHistory } from "./middlewares/spamFilter.js"
 import { handleBlockUser, handleUnblockUser, getBlockedUsers, isUserBlocked } from "./controllers/chat.js"
 // Import the new inappropriate content filter functions
-import { 
-  checkInappropriateContent, 
-  blockUserForInappropriate, 
-} from "./middlewares/InappropriateContentFilter.js"
+import { checkInappropriateContent } from "./middlewares/InappropriateContentFilter.js"
 
 import userRoute from "./routes/user.js"
 import chatRoute from "./routes/chat.js"
@@ -572,6 +570,13 @@ io.on("connection", (socket) => {
             blockedBy: { _id: user._id.toString(), name: user.name },
           })
         }
+        const stateChange = {
+          action: "blocked",
+          chatId,
+          blockedBy: { _id: user._id.toString(), name: user.name },
+          blockedUserId: userId.toString(),
+        }
+        io.to([...new Set([...actorSockets, ...targetSockets])]).emit(BLOCK_STATE_CHANGED, stateChange)
       }
     } catch (error) {
       console.error("Error in BLOCK_USER event:", error)
@@ -602,6 +607,13 @@ io.on("connection", (socket) => {
       for (const targetSocketId of userSocketIDSets.get(targetId) || []) {
         io.to(targetSocketId).emit("user-unblocked-by-peer", { userId: user._id.toString() })
       }
+      const actorSockets = Array.from(userSocketIDSets.get(user._id.toString()) || [])
+      const targetSockets = Array.from(userSocketIDSets.get(targetId) || [])
+      io.to([...new Set([...actorSockets, ...targetSockets])]).emit(BLOCK_STATE_CHANGED, {
+        action: "unblocked",
+        blockedBy: { _id: user._id.toString(), name: user.name },
+        blockedUserId: targetId,
+      })
     } catch (error) {
       console.error("Error in UNBLOCK_USER event:", error)
       socket.emit("user-unblocked", { success: false, userId, message: "Could not unblock this user." })
@@ -1097,39 +1109,6 @@ io.on("connection", (socket) => {
     }
   })
 
-  // Add a new socket event handler for blocking users due to inappropriate content
-  socket.on("block-for-inappropriate", async ({ userId }) => {
-    try {
-      const success = await blockUserForInappropriate(userId, user._id.toString())
-
-      if (success) {
-        // Notify the blocked user
-        const blockedUserSocketIds = Array.from(userSocketIDSets.get(userId.toString()) || [])
-
-        if (blockedUserSocketIds.length) {
-          io.to(blockedUserSocketIds).emit(USER_BLOCKED, {
-            blockedBy: {
-              _id: user._id,
-              name: user.name,
-            },
-            reason: "inappropriate content"
-          })
-        }
-
-        // Notify the user who blocked
-        socket.emit(MESSAGE_BLOCKED, {
-          message: `You have successfully blocked the user for inappropriate content.`,
-          blockedUserId: userId,
-        })
-      }
-    } catch (error) {
-      console.error("Error blocking user for inappropriate content:", error)
-      socket.emit(MESSAGE_BLOCKED, {
-        message: `Failed to block user. Please try again.`,
-        error: true,
-      })
-    }
-  })
 })
 
 app.use(errorMiddleware)
