@@ -555,8 +555,10 @@ io.on("connection", (socket) => {
       if (result.success) {
         const actorSockets = Array.from(userSocketIDSets.get(user._id.toString()) || [])
         const targetSockets = Array.from(userSocketIDSets.get(userId.toString()) || [])
+        const refreshedUsers = await getBlockedUsers(user._id)
         for (const actorSocketId of actorSockets) {
           if (actorSocketId !== socket.id) io.to(actorSocketId).emit(BLOCK_USER_RESULT, { ...result, chatId })
+          io.to(actorSocketId).emit("blocked-users-response", { blockedUsers: refreshedUsers.blockedUsers || [] })
         }
         for (const targetSocketId of targetSockets) {
           io.to(targetSocketId).emit(USER_BLOCKED, {
@@ -607,12 +609,18 @@ io.on("connection", (socket) => {
   })
 
   // Get blocked users handler
-  socket.on(GET_BLOCKED_USERS, async () => {
+  socket.on(GET_BLOCKED_USERS, async ({ chatId } = {}) => {
     try {
       const result = await getBlockedUsers(user._id)
       const blockedUsers = result.blockedUsers || []
+      let blockedByPeer = false
+      if (chatId) {
+        const chat = await Chat.findOne({ _id: chatId, members: user._id, groupChat: false }).select("members")
+        const peerId = chat?.members.find((memberId) => memberId.toString() !== user._id.toString())
+        if (peerId) blockedByPeer = await isUserBlocked(peerId, user._id)
+      }
       const activeSockets = Array.from(userSocketIDSets.get(user._id.toString()) || [socket.id])
-      for (const activeSocketId of activeSockets) io.to(activeSocketId).emit("blocked-users-response", { blockedUsers })
+      for (const activeSocketId of activeSockets) io.to(activeSocketId).emit("blocked-users-response", { blockedUsers, chatId, blockedByPeer })
     } catch (error) {
       console.error("Error in GET_BLOCKED_USERS event:", error)
       socket.emit("blocked-users-response", { blockedUsers: [] })
