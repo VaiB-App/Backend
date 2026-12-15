@@ -62,12 +62,13 @@ app.get("/friends", getMyFriends);
 
 
 // Block a user
-app.post("/block/:id", isAuthenticated, blockUser);
+app.post("/block/:id", blockUser);
 
 // Unblock a user
-app.post("/unblock/:id", isAuthenticated, unblockUser);
+app.post("/unblock/:id", unblockUser);
 
 // Get blocked users
-app.get("/blocked", isAuthenticated, getBlockedUsers);
+app.get("/blocked", getBlockedUsers);
+app.get("/blocked-users", getBlockedUsers);
 
 export default app;
